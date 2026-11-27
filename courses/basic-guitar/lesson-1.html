@@ -1149,7 +1149,8 @@ function playNote(s,f){
 }
 
 // ── FRETBOARD BUILDER ────────────────────────────────────────────────
-function buildFretboard(cid){
+function buildFretboard(cid,opt){
+  const PENT=!!(opt&&opt.pent);
   const wrap=document.getElementById(cid);if(!wrap)return;
 
   // ── All 12 major + 12 minor scales generated from intervals ──────
@@ -1161,22 +1162,23 @@ function buildFretboard(cid){
     return {root, notes:new Set(intervals.map(i=>(root+i)%12))};
   }
 
-  let fbMode='all', scaleType='major', scaleRoot=0;
-  function curScale(){ return makeScale(scaleRoot, scaleType==='major'?MAJ_INT:MIN_INT); }
+  const MAJP_INT=[0,2,4,7,9], MINP_INT=[0,3,5,7,10];
+  let fbMode=PENT?'scale':'all', scaleType='major', scaleRoot=PENT?0:0;
+  function curScale(){ return makeScale(scaleRoot, PENT?(scaleType==='major'?MAJP_INT:MINP_INT):(scaleType==='major'?MAJ_INT:MIN_INT)); }
 
   // ── Build UI ──────────────────────────────────────────────────────
   wrap.innerHTML=`
     <div class="pill-row">
       <span class="pill-lbl">Show:</span>
-      <button class="pill active" onclick="fbM_${cid}('all',this)">All notes</button>
-      <button class="pill" onclick="fbM_${cid}('scale',this)">Scale</button>
+      <button class="pill${PENT?'':' active'}" onclick="fbM_${cid}('all',this)">All notes</button>
+      <button class="pill${PENT?' active':''}" onclick="fbM_${cid}('scale',this)">${PENT?'Pentatonic':'Scale'}</button>
       <button class="pill" onclick="fbM_${cid}('none',this)">Clean</button>
     </div>
-    <div id="fbsr_${cid}" style="display:none;margin-top:4px;">
+    <div id="fbsr_${cid}" style="display:${PENT?'block':'none'};margin-top:4px;">
       <div class="pill-row">
         <span class="pill-lbl">Type:</span>
-        <button class="pill active" id="fbtype_${cid}_major" onclick="fbT_${cid}('major',this)">Major</button>
-        <button class="pill"        id="fbtype_${cid}_minor" onclick="fbT_${cid}('minor',this)">Minor</button>
+        <button class="pill active" id="fbtype_${cid}_major" onclick="fbT_${cid}('major',this)">${PENT?'Major pentatonic':'Major'}</button>
+        <button class="pill"        id="fbtype_${cid}_minor" onclick="fbT_${cid}('minor',this)">${PENT?'Minor pentatonic':'Minor'}</button>
       </div>
       <div class="pill-row" style="flex-wrap:wrap;gap:4px;margin-top:4px;">
         <span class="pill-lbl">Root:</span>
@@ -1196,7 +1198,7 @@ function buildFretboard(cid){
   // ── Render fretboard ──────────────────────────────────────────────
   function render(){
     const sc=curScale();
-    const scaleName=NOTE_NAMES[scaleRoot]+' '+(scaleType==='major'?'major':'minor');
+    const scaleName=NOTE_NAMES[scaleRoot]+' '+(scaleType==='major'?'major':'minor')+(PENT?' pentatonic':'');
     const table=document.getElementById('fbt_'+cid);
     table.innerHTML='';
 
@@ -1347,6 +1349,20 @@ function ksEx(g,type,root,n,pi,tot,cat,id){
       ex.name=ALL_EX[at].name;add.push(ex);
     });
     ALL_EX.splice.apply(ALL_EX,[at+1,0].concat(add));
+  });
+  // two-octave, six-string, four-finger runs for C major and A minor
+  [['cm_6s','cm_6s2','cmaj','C major',0,'two consecutive C major octaves (C to C to C) across all six strings in one hand position, frets 7–10. One finger per fret: Index=1 Middle=2 Ring=3 Pinky=4. Your hand stays still; each finger just reaches for its fret.','7–10',
+    [[5,8,2],[5,10,4],[4,7,1],[4,8,2],[4,10,4],[3,7,1],[3,9,3],[3,10,4],[2,7,1],[2,9,3],[2,10,4],[1,8,2],[1,10,4],[0,7,1],[0,8,2]]],
+   ['am_6s','am_6s2','amin','A minor',9,'two consecutive A minor octaves (A to A to A) across all six strings, frets 4–8. Index plays fret 5, Ring fret 7, Pinky fret 8. On the G string your hand shifts back one fret: Index=fret 4, Middle=fret 5, Pinky=fret 7. On the B string use Index, Middle, Pinky for frets 5, 6, 8.','4–8',
+    [[5,5,1],[5,7,3],[5,8,4],[4,5,1],[4,7,3],[4,8,4],[3,5,1],[3,7,3],[2,4,1],[2,5,2],[2,7,4],[1,5,1],[1,6,2],[1,8,4],[0,5,1]]]
+  ].forEach(function(c){
+    const at=ALL_EX.findIndex(function(e){return e.id===c[0];});if(at<0)return;
+    const steps=c[7].map(function(t){
+      const pc=(KS_OPEN[t[0]]+t[1])%12,st={s:t[0],f:t[1],l:NN[pc],fi:t[2]};
+      if(pc===c[4])st.r=1;return st;});
+    ALL_EX.splice(at+1,0,{id:c[1],name:c[3]+' — 6 strings, 2 octaves',cat:c[2],level:'i',
+      sub:'Low E → high e · 4 fingers · 2 octaves',
+      desc:c[3]+': '+c[5],steps:ud(steps)});
   });
 })();
 
@@ -2482,7 +2498,7 @@ function renderLesson(l,i){
   document.getElementById('main').appendChild(div);
 
   // init tools
-  if(l.tool==='fretboard'||l.tool==='both') buildFretboard('fbtool_'+l.id);
+  if(l.tool==='fretboard'||l.tool==='both') buildFretboard('fbtool_'+l.id,l.id==='pentatonic'?{pent:true}:null);
   if(l.tool==='exercises'||l.tool==='both') buildPlayer('eptool_'+l.id, l.filter||[]);
   initVis(l.id);
 }
