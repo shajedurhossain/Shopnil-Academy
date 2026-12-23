@@ -15,18 +15,6 @@ Options:
   --file      Single chapter HTML file (alternative to --chapters)
   --dry-run   Extract and count strings only, no generation
   --force     Regenerate files even if they already exist in R2
-  --retry-hashes  Comma-separated list of specific FNV-1a hashes to
-                  force-regenerate. Restricts the run to ONLY those
-                  hashes (skip-checks bypassed for them, nothing else
-                  touched) -- for fixing a handful of bad files without
-                  re-synthesising or re-uploading everything else.
-                  Example:
-                  python generate_audio.py --lang bn --file chapter1.html \\
-                      --retry-hashes da5f2cfa,d95f2b67,c75f0f11,de5f3346,7479ba35
-
-                  Any hash listed in TTS_OVERRIDES (below) automatically picks
-                  up its one-off voice/rate/text fix when it's (re)generated
-                  this way -- nothing extra to pass on the command line.
 """
 
 import os, re, sys, csv, html as html_mod, argparse, tempfile, time
@@ -51,37 +39,6 @@ VOICES = {
 MANIFEST_KEY = 'audio/manifest.csv'
 BUCKET       = os.getenv('R2_BUCKET', 'shopnil-media')
 MEDIA_BASE   = 'https://media.shopnilacademy.com'
-
-# ── One-off per-hash overrides ──────────────────────────────────────────────
-# For specific strings where Chirp 3: HD produces near-silent audio on the
-# bare, isolated text (seen so far only with very short single-grapheme
-# Bangla letters: অ, আ, ঐ, হ, কি). Found via targeted experimentation across
-# several diagnose_tts_round*.py scripts: voice, rate, punctuation position,
-# SSML silence tags and text-doubling were all tried. Staying on Chirp3 HD
-# with just a text/rate tweak (trailing period for আ, rate=1.0 for ঐ) DID
-# work in isolated testing, but a real production run reproduced silence
-# again for both with verified-identical parameters -- proving that fix is
-# not reliably reproducible call-to-call (Chirp3 HD's collapse on these
-# short inputs isn't fully deterministic). All 5 are therefore routed to
-# the same non-Chirp3 fallback voice instead, which doesn't share whatever
-# internal behaviour causes the collapse and has held up consistently.
-#
-# Each entry may set any combination of:
-#   'voice_name'  - full voice override (skips the normal VOICES[lang][speaker]
-#                   lookup entirely)
-#   'rate'        - overrides speaking_rate (pipeline default is 0.9)
-#   'text_suffix' - appended to the text sent to the TTS API ONLY. The hash
-#                   (and the manifest's recorded text) is still computed from
-#                   the ORIGINAL bare string, so the JS lookup is unaffected.
-# Keyed by FNV-1a hash of the ORIGINAL (un-suffixed) string. Add future
-# one-off fixes here rather than hard-coding them into the main loop.
-TTS_OVERRIDES = {
-    'da5f2cfa': {'voice_name': 'bn-IN-Standard-A'},  # অ
-    'd95f2b67': {'voice_name': 'bn-IN-Standard-A'},  # আ - period trick worked in testing, failed in production
-    'c75f0f11': {'voice_name': 'bn-IN-Standard-A'},  # ঐ - rate trick worked in testing, failed in production
-    'de5f3346': {'voice_name': 'bn-IN-Standard-A'},  # হ
-    '7479ba35': {'voice_name': 'bn-IN-Standard-A'},  # কি
-}
 
 # ── FNV-1a 32-bit hash ─────────────────────────────────────────────────────
 def fnv1a(s):
@@ -190,22 +147,28 @@ def extract_strings(fname, lang):
     strings = {s for s in strings if s.strip()}
     return strings
 
+def extract_male_strings(fname):
+    # lines spoken by male characters: onclick="ttsM('...')" -> male voice,
+    # stored under audio/<lang>/m/<hash>.mp3
+    with open(fname, 'r', encoding='utf-8') as f:
+        content = f.read()
+    out = set()
+    for m in re.finditer(r"""ttsM\(\s*['"]([^'"]+)['"]\s*\)""", content):
+        out.add(html_mod.unescape(m.group(1)))
+    return {s for s in out if s.strip()}
+
 # ── Synthesise one string with Chirp 3: HD ────────────────────────────────
-# voice_name_override / rate_override let a specific hash bypass the normal
-# voice/rate (see TTS_OVERRIDES above) without touching every other string.
-def synthesise(text, lang, speaker='f', voice_name_override=None, rate_override=None):
+def synthesise(text, lang, speaker='f'):
     voice_cfg = VOICES[lang]
     client = texttospeech.TextToSpeechClient()
-    voice_name = voice_name_override if voice_name_override else voice_cfg[speaker]
-    rate = rate_override if rate_override is not None else 0.9   # slightly slower for A1 learners
     resp = client.synthesize_speech(
         input=texttospeech.SynthesisInput(text=text),
         voice=texttospeech.VoiceSelectionParams(
             language_code=voice_cfg['code'],
-            name=voice_name),
+            name=voice_cfg[speaker]),
         audio_config=texttospeech.AudioConfig(
             audio_encoding=texttospeech.AudioEncoding.MP3,
-            speaking_rate=rate),
+            speaking_rate=0.9),   # slightly slower for A1 learners
     )
     return resp.audio_content
 
@@ -245,11 +208,7 @@ def main():
     parser.add_argument('--dry-run',  action='store_true')
     parser.add_argument('--force',    action='store_true',
                         help='Regenerate even if file exists in R2')
-    parser.add_argument('--retry-hashes', default='',
-                        help='Comma-separated FNV-1a hashes to force-regenerate; '
-                             'restricts the whole run to just these hashes')
     args = parser.parse_args()
-    retry_hashes = {h.strip() for h in args.retry_hashes.split(',') if h.strip()}
 
     if not args.chapters and not args.file:
         print('Error: provide --chapters or --file')
@@ -287,21 +246,11 @@ def main():
         s = extract_strings(fname, args.lang)
         print('  {0}: {1} strings'.format(os.path.basename(fname), len(s)))
         all_strings |= s
+    male_strings = set()
+    for fname in chapter_files:
+        male_strings |= extract_male_strings(fname)
     print('  Total unique strings:', len(all_strings))
-
-    if retry_hashes:
-        before = len(all_strings)
-        all_strings = {s for s in all_strings if fnv1a(s) in retry_hashes}
-        found_hashes = {fnv1a(s) for s in all_strings}
-        missing = retry_hashes - found_hashes
-        print('  --retry-hashes given: restricting {0} strings down to {1} matching hash(es)'.format(
-            before, len(all_strings)))
-        for s in sorted(all_strings):
-            print('    retry: [{0}] {1}'.format(fnv1a(s), s[:55]))
-        if missing:
-            print('  WARNING: {0} requested hash(es) not found in any extracted string: {1}'.format(
-                len(missing), ', '.join(sorted(missing))))
-            print('  (nothing will be generated for those -- check the hash is still correct)')
+    print('  Male-voice strings:', len(male_strings))
 
     if args.dry_run:
         print()
@@ -330,51 +279,62 @@ def main():
     for text in sorted(all_strings):
         h = fnv1a(text)
         key = 'audio/{0}/{1}.mp3'.format(args.lang, h)
-        force_this = args.force or (h in retry_hashes)
 
         # Check if already in R2
-        if not force_this and h in existing_hashes:
+        if not args.force and h in existing_hashes:
             skipped += 1
             continue
 
-        if not force_this and r2_exists(r2, key):
+        if not args.force and r2_exists(r2, key):
             skipped += 1
             existing_hashes.add(h)
             continue
-
-        # Apply any one-off override for this specific hash (see
-        # TTS_OVERRIDES above). The hash, R2 key, and manifest 'text' field
-        # all stay based on the ORIGINAL string -- only what's actually sent
-        # to the TTS API (and which voice/rate) changes.
-        override = TTS_OVERRIDES.get(h, {})
-        synth_text = text + override.get('text_suffix', '')
-        voice_used = override.get('voice_name') or VOICES[args.lang]['f']
 
         # Synthesise
         try:
-            mp3 = synthesise(synth_text, args.lang,
-                              voice_name_override=override.get('voice_name'),
-                              rate_override=override.get('rate'))
+            mp3 = synthesise(text, args.lang)
             upload(r2, mp3, key)
             new_count += 1
             existing_hashes.add(h)
-            # Replace rather than duplicate: a retried hash already has a
-            # (bad) row in the manifest from its first generation.
-            manifest_rows = [row for row in manifest_rows
-                              if not (row.get('hash') == h and row.get('language') == args.lang)]
             manifest_rows.append({
                 'hash': h,
                 'language': args.lang,
-                'voice': voice_used,
+                'voice': VOICES[args.lang]['f'],
                 'course': args.course,
                 'text': text,
             })
-            override_note = '  [override: {0}]'.format(override) if override else ''
-            print('  NEW [{0}] {1}{2}'.format(h, text[:55], override_note))
+            print('  NEW [{0}] {1}'.format(h, text[:55]))
             # Small delay to avoid rate limiting
             time.sleep(0.1)
         except Exception as e:
             print('  FAILED: {0} | {1}'.format(repr(text[:40]), str(e)[:60]))
+            failed += 1
+
+    # ---- male voice lines (audio/<lang>/m/<hash>.mp3, Charon) ----
+    male_done = {row['hash'] for row in manifest_rows
+                 if row.get('language') == args.lang and 'Charon' in row.get('voice', '')}
+    for text in sorted(male_strings):
+        h = fnv1a(text)
+        key = 'audio/{0}/m/{1}.mp3'.format(args.lang, h)
+        if not args.force and (h in male_done or r2_exists(r2, key)):
+            skipped += 1
+            continue
+        try:
+            mp3 = synthesise(text, args.lang, 'm')
+            upload(r2, mp3, key)
+            new_count += 1
+            male_done.add(h)
+            manifest_rows.append({
+                'hash': h,
+                'language': args.lang,
+                'voice': VOICES[args.lang]['m'],
+                'course': args.course,
+                'text': text,
+            })
+            print('  NEW (male) [{0}] {1}'.format(h, text[:55]))
+            time.sleep(0.1)
+        except Exception as e:
+            print('  FAILED (male): {0} | {1}'.format(repr(text[:40]), str(e)[:60]))
             failed += 1
 
     print()
